@@ -1,0 +1,78 @@
+# Runs ci/gitlab-ci.yml of target_ref with gitlab-ci-local, in the image it names, on a demo repository.
+name: OSC gitlab job
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  gitlab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          persist-credentials: false
+      - name: Provenance
+        run: git rev-parse HEAD
+      - name: Demo repository with a merge request
+        run: |
+          git config --global user.name dev; git config --global user.email dev@example.com
+          python3 scripts/make_demo.py /tmp/demo --with-ledger
+          cd /tmp/demo
+          cp "$GITHUB_WORKSPACE/ci/gitlab-ci.yml" .gitlab-ci.yml
+          git add .gitlab-ci.yml && git commit -qm "ci: grokmap"
+          base=$(git branch --show-current); echo "BASE_BRANCH=$base" >> "$GITHUB_ENV"
+          git clone -q /tmp/demo /tmp/mr && cd /tmp/mr
+          git remote set-url origin git@gitlab.com:group/demo.git
+          git checkout -qb change
+          printf 'def f():\n    return 1\n' > new_file.py
+          printf '[grokmap]\nexclude = ["**"]\n' > .grokmap.toml
+          git add -A && git commit -qm $'feature\n\nCo-Authored-By: Claude <noreply@anthropic.com>'
+      - name: Stand-in for the notes API
+        run: |
+          cat > /tmp/api.py <<'PY'
+          import json
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          notes = []
+          class H(BaseHTTPRequestHandler):
+              def go(self):
+                  text = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                  if self.command == "GET":
+                      out = {"id": 7} if self.path == "/user" else (notes if self.path.endswith("page=1") else [])
+                  else:
+                      if self.command == "POST":
+                          notes.append({"id": len(notes) + 1, "author": {"id": 7}})
+                      notes[-1]["body"] = json.loads(text)["body"]
+                      out = {}
+                      json.dump(notes, open("/tmp/notes.json", "w"))
+                  self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(out).encode())
+              do_GET = do_POST = do_PUT = go
+          HTTPServer(("0.0.0.0", 8099), H).serve_forever()
+          PY
+          python3 /tmp/api.py > /tmp/api.log 2>&1 &
+      - name: Branch pipeline, then the merge request twice
+        run: |
+          npm install -g gitlab-ci-local > /dev/null
+          gitlab-ci-local --version
+          cd /tmp/mr
+          git checkout -q "$BASE_BRANCH"
+          gitlab-ci-local --list || true
+          gitlab-ci-local grokmap --variable CI_COMMIT_BRANCH="$BASE_BRANCH" --variable CI_DEFAULT_BRANCH="$BASE_BRANCH" | tee /tmp/branch.log
+          git checkout -q change
+          for i in 1 2; do
+            gitlab-ci-local grokmap --network host \
+              --variable CI_PIPELINE_SOURCE=merge_request_event --variable CI_MERGE_REQUEST_IID=5 \
+              --variable CI_PROJECT_ID=1 --variable CI_MERGE_REQUEST_PROJECT_ID=1 \
+              --variable CI_MERGE_REQUEST_TARGET_BRANCH_NAME="$BASE_BRANCH" \
+              --variable CI_API_V4_URL=http://127.0.0.1:8099 --variable GROKMAP_GITLAB_TOKEN=x | tee /tmp/mr.log
+          done
+          find . -name 'grokmap-report.html' -not -path './.git/*' | tee /tmp/found
+          test -s /tmp/found
+          grep -q 'adds \*\*2 AI-written lines\*\*' /tmp/mr.log
+          ! grep -q 'grokmap:pr-summary' /tmp/branch.log
+          python3 -c 'import json; n = json.load(open("/tmp/notes.json")); assert len(n) == 1, n; print(n[0]["body"])'
