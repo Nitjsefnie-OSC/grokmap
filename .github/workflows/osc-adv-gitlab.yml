@@ -22,7 +22,7 @@ jobs:
       - name: Demo repository with a merge request
         run: |
           git config --global user.name dev; git config --global user.email dev@example.com
-          python3 scripts/make_demo.py /tmp/demo --with-ledger
+          PYTHONPATH=src python3 scripts/make_demo.py /tmp/demo --with-ledger
           cd /tmp/demo
           cp "$GITHUB_WORKSPACE/ci/gitlab-ci.yml" .gitlab-ci.yml
           git add .gitlab-ci.yml && git commit -qm "ci: grokmap"
